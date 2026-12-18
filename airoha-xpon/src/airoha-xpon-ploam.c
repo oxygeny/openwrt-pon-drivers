@@ -343,7 +343,7 @@ static int airoha_xpon_apply_data_paths_locked(
 		ret = airoha_xpon_set_gem(xpon, next[i].gem_id, true,
 		                          !next[i].multicast);
 		if (ret)
-			goto out_ploam;
+			goto out_restore;
 		if (next[i].multicast)
 			continue;
 		flows[flow_count].tcont = next[i].tcont;
@@ -355,7 +355,7 @@ static int airoha_xpon_apply_data_paths_locked(
 
 	ret = airoha_eth_pon_replace_flows(xpon->pon_netdev, flows, flow_count);
 	if (ret)
-		goto out_ploam;
+		goto out_restore;
 
 	/*
 	 * QDMA flow replacement publishes the new path atomically. Release the old
@@ -386,6 +386,35 @@ static int airoha_xpon_apply_data_paths_locked(
 	airoha_xpon_set_data_path_link(xpon, true);
 	dev_info(xpon->dev, "data paths mapped: count=%u\n", count);
 
+out_restore:
+	/*
+	 * The link was stopped above and the GEM table may hold partial updates.
+	 * Restore the previous GEM programming and service link before returning;
+	 * the saved data_path still describes the active mapping.
+	 */
+	if (ret) {
+		for (i = 0; i < count; i++) {
+			if (airoha_xpon_data_path_has_gem(xpon->data_path.entries,
+			                                  xpon->data_path.count,
+			                                  next[i].gem_id))
+				continue;
+			if (airoha_xpon_set_gem(xpon, next[i].gem_id, false,
+			                        !next[i].multicast))
+				dev_warn(xpon->dev,
+				         "data path rollback: GEM %u disable failed\n",
+				         next[i].gem_id);
+		}
+		for (i = 0; i < xpon->data_path.count; i++)
+			if (airoha_xpon_set_gem(xpon,
+			                        xpon->data_path.entries[i].gem_id,
+			                        true,
+			                        !xpon->data_path.entries[i].multicast))
+				dev_warn(xpon->dev,
+				         "data path rollback: GEM %u restore failed\n",
+				         xpon->data_path.entries[i].gem_id);
+		if (xpon->data_path.configured)
+			airoha_xpon_set_data_path_link(xpon, true);
+	}
 out_ploam:
 	mutex_unlock(&xpon->ploam_lock);
 	return ret;
@@ -501,6 +530,35 @@ int airoha_xpon_clear_data_path(struct airoha_xpon *xpon)
 		xpon->service_ready = false;
 		airoha_xpon_leds_update(xpon);
 		dev_info(xpon->dev, "data path cleared\n");
+	} else {
+		struct airoha_pon_flow_config flows[AIROHA_XPON_MAX_DATA_PATHS];
+		const struct airoha_xpon_data_path_entry *entry;
+		unsigned int i, flow_count = 0;
+
+		/*
+		 * Clearing failed before the saved path was released. Restore the
+		 * flow table, GEM entries, and service link it still owns.
+		 */
+		for (i = 0; i < xpon->data_path.count; i++) {
+			entry = &xpon->data_path.entries[i];
+			if (airoha_xpon_set_gem(xpon, entry->gem_id, true,
+			                        !entry->multicast))
+				dev_warn(xpon->dev,
+				         "data path rollback: GEM %u restore failed\n",
+				         entry->gem_id);
+			if (entry->multicast)
+				continue;
+			flows[flow_count].tcont = entry->tcont;
+			flows[flow_count].gem_id = entry->gem_id;
+			flows[flow_count].vlan_id = entry->vlan_id;
+			flows[flow_count].pbit_mask = entry->pbit_mask;
+			flow_count++;
+		}
+		if (airoha_eth_pon_replace_flows(xpon->pon_netdev, flows,
+		                                 flow_count))
+			dev_warn(xpon->dev,
+			         "data path rollback: flow restore failed\n");
+		airoha_xpon_set_data_path_link(xpon, true);
 	}
 	mutex_unlock(&xpon->ploam_lock);
 out_state:
